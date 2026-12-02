@@ -554,8 +554,12 @@ class FuyaoProvider:
                 ):
                     sources.append(("10d", tail_start, end_d))
                 else:
-                    # 多年 dump 与请求终点之间存在不可验证的缺口,不能返回半段数据。
-                    sources = [("api", start_d, end_d)]
+                    # 只回退「dump 未覆盖的尾段」，绝不把整个区间退回逐只接口。
+                    # 2026-11-20 起每天 15:35 都是这里：10d dump 尾日还差一天 →
+                    # 全区间走 api(5500 只 × 1 请求) → HTTP 429 → 整轮作废 →
+                    # 分区停在 15:00 的盘中快照，收盘价集体错到 13.48 元。
+                    if tail_start <= end_d:
+                        sources.append(("api", tail_start, end_d))
         else:
             sources.append(("api", start_d, end_d))
 

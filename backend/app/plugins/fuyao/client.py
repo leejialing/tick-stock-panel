@@ -62,13 +62,43 @@ class FuyaoClient:
 
     # ---- 内部 ----
     def _get(self, path: str, params: dict) -> dict:
-        """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。"""
-        try:
-            resp = self._http.get(path, params=params)
-        except httpx.HTTPError as e:
-            raise FuyaoError(f"网络请求失败: {e}") from e
-        if resp.status_code != 200:
-            raise FuyaoError(f"HTTP {resp.status_code}: {path}")
+        """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。
+
+        429/503 退避重试：收盘后补数窗口全市场逐只请求必然撞限频，一次 429 就让
+        整轮盘后管道作废（2026-11-20 起天天如此，见 provider.iter_daily 尾段回退）。
+        只对「限频/暂时不可用」重试，其余 4xx 立即失败，避免把参数错误拖成重试风暴。
+        """
+        delay = 1.0
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                resp = self._http.get(path, params=params)
+            except httpx.HTTPError as e:
+                last_err = e
+                if attempt == 3:
+                    raise FuyaoError(f"网络请求失败: {e}") from e
+                time.sleep(delay)
+                delay *= 2
+                continue
+            if resp.status_code in (429, 503):
+                last_err = FuyaoError(f"HTTP {resp.status_code}: {path}")
+                if attempt == 3:
+                    raise last_err
+                # 服务端给了 Retry-After 就听它的，否则指数退避
+                wait = resp.headers.get("Retry-After", "")
+                try:
+                    delay = max(delay, float(wait))
+                except (TypeError, ValueError):
+                    pass
+                logger.warning("扶摇限频 %s，%.1fs 后重试 (%d/3)", resp.status_code, delay, attempt + 1)
+                time.sleep(delay)
+                delay *= 2
+                continue
+            if resp.status_code != 200:
+                raise FuyaoError(f"HTTP {resp.status_code}: {path}")
+            break
+        else:  # pragma: no cover - 循环必在内部 raise/break
+            raise FuyaoError(f"请求失败: {last_err}")
         try:
             payload = resp.json()
         except ValueError as e:
