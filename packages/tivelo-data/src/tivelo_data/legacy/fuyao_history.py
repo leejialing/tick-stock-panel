@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from decimal import Decimal
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://fuyao.aicubes.cn"
 HISTORICAL_BATCH_LIMIT = 10
@@ -60,7 +64,31 @@ class FuyaoHistoryClient:
 
     # ---- 内部 ----
     def _get(self, path: str, params: dict) -> dict:
-        """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。"""
+        """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。
+
+        429/503 退避重试。收盘后补数窗口要按标的逐只拉历史, 一次限频就能让整轮
+        盘后管道作废(2026-11-20 起连续 10 个交易日的 kline_daily 都停在 15:00
+        的盘中快照, 收盘价最大偏 13 元)。只重试「限频/暂时不可用」: 其余 4xx
+        立刻失败, 免得把参数错误拖成重试风暴。
+        """
+        delay = 1.0
+        for attempt in range(4):
+            try:
+                return self._get_once(path, params)
+            except FuyaoError as e:
+                retryable = e.transport or e.status in (429, 503)
+                if not retryable or attempt == 3:
+                    raise
+                wait = e.retry_after if e.retry_after is not None else delay
+                logger.warning(
+                    "扶摇限频/不可用 %s，%.1fs 后重试 (%d/3)",
+                    f"HTTP {e.status}" if e.status else type(e).__name__, wait, attempt + 1,
+                )
+                time.sleep(wait)
+                delay = min(delay * 2, 30.0)
+        raise FuyaoError(f"重试后仍失败: {path}")  # pragma: no cover
+
+    def _get_once(self, path: str, params: dict) -> dict:
         try:
             resp = self._http.get(path, params=params)
         except httpx.HTTPError as e:
