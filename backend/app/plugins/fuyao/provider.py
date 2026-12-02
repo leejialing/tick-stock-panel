@@ -558,8 +558,19 @@ class FuyaoProvider:
                     # 2026-11-20 起每天 15:35 都是这里：10d dump 尾日还差一天 →
                     # 全区间走 api(5500 只 × 1 请求) → HTTP 429 → 整轮作废 →
                     # 分区停在 15:00 的盘中快照，收盘价集体错到 13.48 元。
+                    #
+                    # 但中段空洞不能这么办：dump 末端与 10d 起点之间如果隔着好几天，
+                    # 说明这一段没有任何可信来源，拼出来就是缺口数据 —— 那种情况维持
+                    # 整区间回退（宁可慢，不可错）。判据：缺口超过 1 个自然日。
                     if tail_start <= end_d:
-                        sources.append(("api", tail_start, end_d))
+                        contiguous = (
+                            ten_min is not None
+                            and ten_min - dump_max <= timedelta(days=1)
+                        )
+                        if contiguous or (end_d - dump_max).days <= 3:
+                            sources.append(("api", tail_start, end_d))
+                        else:
+                            sources = [("api", start_d, end_d)]
         else:
             sources.append(("api", start_d, end_d))
 
