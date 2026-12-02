@@ -159,16 +159,20 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             daily_health.mark_enriched_ready(root, asset, start=start, symbols=selected,
                                              days=handled_days[asset])
 
-        _refresh_repair_dependents(repo, entries, assets, emit)
+        _refresh_repair_dependents(repo, entries, assets, emit, handled)
         for asset in assets:
-            day = min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset)
+            # 不能用 entries 反推日期: 上面 record_scan 已把刚修好的分区记成干净,
+            # snapshot 里可能一条该资产的记录都不剩 → min() 空序列崩溃
+            # (2026-12-02 修 11-20~12-01 时就崩在这里, 数据已写、后置刷新没跑)。
+            day = min(d for a, d in handled if a == asset)
             daily_health.complete(root, asset, start=day, symbols=None, days=handled_days[asset])
         return {"repaired_partitions": len(targets)}
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit) -> None:
+def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit,
+                               handled: set[tuple[str, date]] | None = None) -> None:
     from app.services import strategy_cache
     from app.services.screener import ScreenerService
 
@@ -183,7 +187,11 @@ def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit
         repo.invalidate_enriched_asset("etf")
         ScreenerService.clear_history_cache()
     if "stock" in assets:
-        _refresh_market_statistics(repo, min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == "stock"), emit)
+        # 同修多天时 entries 可能被 record_scan 清零, 用 handled 兜底
+        stock_days = [d for a, d in (handled or set()) if a == "stock"] or \
+                     [date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == "stock"]
+        if stock_days:
+            _refresh_market_statistics(repo, min(stock_days), emit)
 
 
 def _refresh_market_statistics(repo, start: date, emit) -> None:
